@@ -52,7 +52,7 @@ jobs:
               assert all(re.fullmatch(run+r"/[15]/(manifest.json|grid.bin|([0-9]+|s)-[0-9]+_[0-9]+\.bin)", name) for name in z.namelist())
               for km,dt in [(1,20),(5,60)]:
                   data=json.loads(z.read(f"{run}/{km}/manifest.json"))
-                  assert data["run"]==run and data["minutes"]==dt and data["steps"]==list(range(2160//dt+1))
+                  assert data["run"]==run and data["minutes"]==dt and data["steps"]==list(range(2520//dt+1))
               z.extractall("site")
           PY
             rm forecast.zip SHA256SUMS
