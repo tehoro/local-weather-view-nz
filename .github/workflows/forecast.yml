@@ -1,0 +1,67 @@
+name: Publish verified WRF window
+on:
+  workflow_dispatch:
+    inputs:
+      cycle:
+        description: WRF initialization in UTC (YYYYMMDDHH)
+        required: true
+      previous:
+        description: Previous published cycle for open sessions
+        required: true
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: nz-weather-pages
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            dunedin-v1
+      - name: Assemble current and previous data
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CYCLE: ${{ inputs.cycle }}
+          PREV: ${{ inputs.previous }}
+        run: |
+          set -euo pipefail
+          [[ "$CYCLE" =~ ^[0-9]{10}$ && "$PREV" =~ ^[0-9]{10}$ && "$CYCLE" > "$PREV" ]]
+          mkdir site
+          cp -R dunedin-v1 README.md site/
+          for run in "$CYCLE" "$PREV"; do
+            if [[ "$run" == 2026121218 ]]; then
+              git sparse-checkout add 2026121218
+              cp -R 2026121218 site/
+              continue
+            fi
+            gh release download "lwv-$run" -p forecast.zip -p SHA256SUMS
+            sha256sum -c SHA256SUMS
+            python3 - "$run" <<'PY'
+          import json, sys, zipfile, re
+          run = sys.argv[1]
+          with zipfile.ZipFile("forecast.zip") as z:
+              assert all(re.fullmatch(run+r"/[15]/(manifest.json|grid.bin|([0-9]+|s)-[0-9]+_[0-9]+\.bin)", name) for name in z.namelist())
+              for km,dt in [(1,20),(5,60)]:
+                  data=json.loads(z.read(f"{run}/{km}/manifest.json"))
+                  assert data["run"]==run and data["minutes"]==dt and data["steps"]==list(range(2160//dt+1))
+              z.extractall("site")
+          PY
+            rm forecast.zip SHA256SUMS
+          done
+          printf '{"run":"%s","previous":"%s"}\n' "$CYCLE" "$PREV" > site/latest.json
+          test "$(du -sb site | cut -f1)" -lt 990000000
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+          retention-days: 1
+      - uses: actions/deploy-pages@v4
+        id: deploy
