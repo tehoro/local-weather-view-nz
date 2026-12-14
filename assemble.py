@@ -4,6 +4,15 @@ import gzip, hashlib, json, re, shutil, subprocess, sys, zipfile
 from pathlib import Path
 
 
+def join_chunk(old, data, profile):
+    if not profile:
+        return old + data
+    # Each part has five 49-level fields per step followed by the temperature
+    # profiles for all its steps. Keep that layout across hourly extensions.
+    a, b = len(old) * 5 // 6, len(data) * 5 // 6
+    return old[:a] + data[:b] + old[a:] + data[b:]
+
+
 def unpack(folder, out, run, target):
     parts = {}
     legacy = folder / "forecast.zip"
@@ -17,6 +26,7 @@ def unpack(folder, out, run, target):
         assert int(a) not in parts
         parts[int(a)] = (int(b), path, sha)
     surface = {}
+    profile = None
     after = 0
     older = None
     while after < target:
@@ -30,7 +40,13 @@ def unpack(folder, out, run, target):
                 m = json.loads(z.read(prefix + "manifest.json"))
                 count = end * 60 // minutes + 1
                 first = after * 60 // minutes + 1 if after else 0
+                has_temperature = m.get("temperature", False)
+                if profile is None:
+                    profile = has_temperature
+                assert profile is has_temperature
+                stride = 294 if profile else 245
                 assert m == dict(
+                    **({"temperature": True} if profile else {}),
                     run=run,
                     km=km,
                     minutes=minutes,
@@ -60,7 +76,9 @@ def unpack(folder, out, run, target):
                     assert len(old) == oldsize
                     data = read(name, size - oldsize)
                     (dest / name).write_bytes(
-                        gzip.compress(old + data, compresslevel=3, mtime=0)
+                        gzip.compress(
+                            join_chunk(old, data, profile), compresslevel=3, mtime=0
+                        )
                         if old
                         else z.read(prefix + name)
                     )
@@ -72,9 +90,7 @@ def unpack(folder, out, run, target):
                         current / "grid.bin"
                     ).read_bytes() or gzip.decompress(
                         (previous / "grid.bin").read_bytes()
-                    ) == gzip.decompress(
-                        (current / "grid.bin").read_bytes()
-                    )
+                    ) == gzip.decompress((current / "grid.bin").read_bytes())
                 for y in range(0, ny, 24):
                     for x in range(0, nx, 24):
                         n = min(24, nx - x) * min(24, ny - y)
@@ -90,8 +106,8 @@ def unpack(folder, out, run, target):
                             length = min(3, count - k)
                             merge(
                                 str(k // 3) + key,
-                                245 * n * max(0, first - k),
-                                245 * n * length,
+                                stride * n * max(0, first - k),
+                                stride * n * length,
                                 chunks if length == 3 else current,
                             )
                 (current / "manifest.json").write_text(
