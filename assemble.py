@@ -13,7 +13,20 @@ def join_chunk(old, data, profile):
     return old[:a] + data[:b] + old[a:] + data[b:]
 
 
-def unpack(folder, out, run, target):
+def surface_planes(series, n, steps):
+    # Group the low and high bytes of each field over time. Reversible
+    # byte shuffle keeps slowly varying fields in the gzip dictionary.
+    planes = bytearray(len(series))
+    for i in range(40):
+        k = i * n * steps
+        start = (i // 2) * 2 * n + i % 2
+        for j in range(start, len(series), 40 * n):
+            planes[k : k + n] = series[j : j + 2 * n : 2]
+            k += n
+    return gzip.compress(planes, compresslevel=6, mtime=0)
+
+
+def unpack(folder, out, run, target, dense=False):
     parts = {}
     legacy = folder / "forecast.zip"
     if legacy.exists():
@@ -35,7 +48,10 @@ def unpack(folder, out, run, target):
         with path.open("rb") as f:
             assert hashlib.file_digest(f, "sha256").hexdigest() == sha
         with zipfile.ZipFile(path) as z:
-            for km, minutes, nx, ny in [(1, 20, 145, 180), (5, 60, 261, 341)]:
+            for km, minutes, nx, ny in [
+                (1, 20, 145, 180),
+                (5, 20 if dense else 60, 261, 341),
+            ]:
                 prefix = f"{run}/{km}/"
                 m = json.loads(z.read(prefix + "manifest.json"))
                 count = end * 60 // minutes + 1
@@ -47,6 +63,7 @@ def unpack(folder, out, run, target):
                 stride = 294 if profile else 245
                 assert m == dict(
                     **({"temperature": True} if profile else {}),
+                    **({"deltaHeight": True} if dense else {}),
                     run=run,
                     km=km,
                     minutes=minutes,
@@ -90,7 +107,9 @@ def unpack(folder, out, run, target):
                         current / "grid.bin"
                     ).read_bytes() or gzip.decompress(
                         (previous / "grid.bin").read_bytes()
-                    ) == gzip.decompress((current / "grid.bin").read_bytes())
+                    ) == gzip.decompress(
+                        (current / "grid.bin").read_bytes()
+                    )
                 for y in range(0, ny, 24):
                     for x in range(0, nx, 24):
                         n = min(24, nx - x) * min(24, ny - y)
@@ -98,7 +117,11 @@ def unpack(folder, out, run, target):
                         series = surface.setdefault((km, key), bytearray())
                         assert len(series) == 40 * n * first
                         series.extend(read("s" + key, 40 * n * (count - first)))
-                        if end == target or parts[end][0] == target:
+                        if dense and end == target:
+                            (current / ("s" + key)).write_bytes(
+                                surface_planes(series, n, count)
+                            )
+                        elif not dense and (end == target or parts[end][0] == target):
                             (current / ("s" + key)).write_bytes(
                                 gzip.compress(series, compresslevel=3, mtime=0)
                             )
@@ -111,22 +134,32 @@ def unpack(folder, out, run, target):
                                 chunks if length == 3 else current,
                             )
                 (current / "manifest.json").write_text(
-                    json.dumps(dict(m, rolling=True))
+                    json.dumps(
+                        dict(
+                            m,
+                            rolling=True,
+                            **({"surfaceHours": target} if dense else {}),
+                        )
+                    )
                 )
-        # Only retain the two most recent surface snapshots. Completed volumes
+        # Retain the two most recent manifests and partial chunks. Completed volumes
         # remain shared by every horizon of this run.
         if older:
             shutil.rmtree(out / f"h{older}")
         older, after = after, end
 
 
+def dense_cycle(run):
+    return run >= "2026121406"
+
+
 def build(run, end):
     assert re.fullmatch(r"\d{10}", run) and 30 <= end <= 54
     folder = Path("downloads") / run
-    subprocess.run(
-        ["gh", "release", "download", "lwv-" + run, "-D", str(folder)], check=True
-    )
-    unpack(folder, Path("site") / run, run, end)
+    dense = dense_cycle(run)
+    tag = "lwv-" + run + ("-20" if dense else "")
+    subprocess.run(["gh", "release", "download", tag, "-D", str(folder)], check=True)
+    unpack(folder, Path("site") / run / ("m20" if dense else ""), run, end, dense)
 
 
 def main(run, hours, prev, prevhours):
@@ -135,13 +168,18 @@ def main(run, hours, prev, prevhours):
     build(run, end)
     index = dict(run=run, hours=end, previous=None)
 
+    if dense_cycle(run):
+        index["minutes"] = 20
+
     def size():
         return sum(p.stat().st_size for p in site.rglob("*") if p.is_file())
 
-    if prev and prev < run and prev != "2026121218":
+    if prev and prev < run and prev != "2026121218" and size() < 600000000:
         build(prev, int(prevhours))
         if size() < 970000000:
             index.update(previous=prev, previousHours=int(prevhours))
+            if dense_cycle(prev):
+                index["previousMinutes"] = 20
         else:
             shutil.rmtree(site / prev)
     assert size() < 970000000
